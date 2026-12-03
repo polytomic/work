@@ -30,12 +30,13 @@ func batchSlice(n int) [][]int {
 type redisQueue struct {
 	client redis.UniversalClient
 
-	enqueueScript *redis.Script
-	dequeueScript *redis.Script
-	ackScript     *redis.Script
-	findScript    *redis.Script
-	promoteScript *redis.Script
-	metricScript  *redis.Script
+	enqueueScript         *redis.Script
+	enqueueIfAbsentScript *redis.Script
+	dequeueScript         *redis.Script
+	ackScript             *redis.Script
+	findScript            *redis.Script
+	promoteScript         *redis.Script
+	metricScript          *redis.Script
 }
 
 // JobPromoter can update a job's score in the queue to make it immediately
@@ -54,6 +55,12 @@ type RedisQueue interface {
 	BulkJobFinder
 	MetricsExporter
 	JobPromoter
+
+	// EnqueueIfAbsent atomically enqueues a job and returns true if inserted.
+	// If its ID already exists in the namespace (including delayed or in-flight
+	// jobs), it returns false and leaves the stored job and score unchanged.
+	// The ID can be used again after Ack removes the job.
+	EnqueueIfAbsent(job *Job, opt *EnqueueOptions) (bool, error)
 }
 
 // NewRedisQueue creates a new queue stored in redis.
@@ -103,6 +110,18 @@ func NewRedisQueue(client redis.UniversalClient) RedisQueue {
 		added = added + tonumber(redis.call("zadd", queue_key, unpack(promoted_args)))
 	end
 	return added
+	`)
+
+	enqueueIfAbsentScript := redis.NewScript(`
+	local queue_key = KEYS[1]
+	local job_key = KEYS[2]
+	if redis.call("exists", job_key) == 1 then
+		return 0
+	end
+
+	redis.call("zadd", queue_key, ARGV[1], job_key)
+	redis.call("hset", job_key, "allow_promotion", ARGV[2], "msgpack", ARGV[3])
+	return 1
 	`)
 
 	dequeueScript := redis.NewScript(`
@@ -231,18 +250,37 @@ func NewRedisQueue(client redis.UniversalClient) RedisQueue {
 	`)
 
 	return &redisQueue{
-		client:        client,
-		enqueueScript: enqueueScript,
-		dequeueScript: dequeueScript,
-		ackScript:     ackScript,
-		findScript:    findScript,
-		promoteScript: promoteScript,
-		metricScript:  metricScript,
+		client:                client,
+		enqueueScript:         enqueueScript,
+		enqueueIfAbsentScript: enqueueIfAbsentScript,
+		dequeueScript:         dequeueScript,
+		ackScript:             ackScript,
+		findScript:            findScript,
+		promoteScript:         promoteScript,
+		metricScript:          metricScript,
 	}
 }
 
 func (q *redisQueue) Enqueue(job *Job, opt *EnqueueOptions) error {
 	return q.BulkEnqueue([]*Job{job}, opt)
+}
+
+func (q *redisQueue) EnqueueIfAbsent(job *Job, opt *EnqueueOptions) (bool, error) {
+	if err := opt.Validate(); err != nil {
+		return false, err
+	}
+	jobm, err := marshal(job)
+	if err != nil {
+		return false, err
+	}
+	allowPromotion := "0"
+	if job.AllowPromotion {
+		allowPromotion = "1"
+	}
+	keys := []string{opt.Namespace + ":queue:" + opt.QueueID, opt.Namespace + ":job:" + job.ID}
+	added, err := q.enqueueIfAbsentScript.Run(context.Background(), q.client, keys,
+		job.EnqueuedAt.Unix(), allowPromotion, jobm).Int()
+	return added == 1, err
 }
 
 func (q *redisQueue) BulkEnqueue(jobs []*Job, opt *EnqueueOptions) error {
