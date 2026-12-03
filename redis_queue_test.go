@@ -96,6 +96,115 @@ func TestRedisQueueEnqueue(t *testing.T) {
 	require.EqualValues(t, job.EnqueuedAt.Unix()+60, z[0].Score)
 }
 
+func TestRedisQueueEnqueueIfAbsent(t *testing.T) {
+	client := redistest.NewClient()
+	defer client.Close()
+	const ns = "{ns-work}"
+	require.NoError(t, redistest.Reset(client, ns))
+	q := NewRedisQueue(client)
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0)
+
+	for _, tc := range []struct {
+		name           string
+		delay          time.Duration
+		invisibleSec   int64
+		duplicateDelay time.Duration
+		allowPromotion bool
+		promotionField string
+	}{
+		{name: "ready", duplicateDelay: time.Minute, promotionField: "0"},
+		{name: "delayed", delay: time.Minute, duplicateDelay: 2 * time.Minute, promotionField: "0"},
+		{name: "in flight", invisibleSec: 60, duplicateDelay: time.Second, allowPromotion: true, promotionField: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := &EnqueueOptions{Namespace: ns, QueueID: "q1"}
+			job := NewJob()
+			job.EnqueuedAt = now.Add(tc.delay)
+			job.Payload = []byte("original")
+			job.AllowPromotion = tc.allowPromotion
+			jobKey := ns + ":job:" + job.ID
+			queueKey := ns + ":queue:q1"
+
+			inserted, err := q.EnqueueIfAbsent(job, opt)
+			require.NoError(t, err)
+			require.True(t, inserted)
+			if tc.invisibleSec > 0 {
+				dequeued, err := q.Dequeue(&DequeueOptions{Namespace: ns, QueueID: opt.QueueID, At: now, InvisibleSec: tc.invisibleSec})
+				require.NoError(t, err)
+				require.Equal(t, job.ID, dequeued.ID)
+			}
+
+			duplicate := *job
+			duplicate.Payload = []byte("replacement")
+			duplicate.EnqueuedAt = now.Add(tc.duplicateDelay)
+			duplicate.AllowPromotion = !job.AllowPromotion
+			inserted, err = q.EnqueueIfAbsent(&duplicate, opt)
+			require.NoError(t, err)
+			require.False(t, inserted)
+
+			jobs, err := q.BulkFind([]string{job.ID}, &FindOptions{Namespace: ns})
+			require.NoError(t, err)
+			require.NotNil(t, jobs[0])
+			require.Equal(t, job.Payload, jobs[0].Payload)
+			promotion, err := client.HGet(ctx, jobKey, "allow_promotion").Result()
+			require.NoError(t, err)
+			require.Equal(t, tc.promotionField, promotion)
+			score, err := client.ZScore(ctx, queueKey, jobKey).Result()
+			require.NoError(t, err)
+			require.EqualValues(t, job.EnqueuedAt.Unix()+tc.invisibleSec, score)
+
+			require.NoError(t, q.Ack(job, &AckOptions{Namespace: ns, QueueID: opt.QueueID}))
+			inserted, err = q.EnqueueIfAbsent(&duplicate, opt)
+			require.NoError(t, err)
+			require.True(t, inserted, "Ack should make the ID reusable")
+			require.NoError(t, q.Ack(job, &AckOptions{Namespace: ns, QueueID: opt.QueueID}))
+		})
+	}
+}
+
+func TestRedisQueueEnqueueIfAbsentConcurrent(t *testing.T) {
+	client := redistest.NewClient()
+	defer client.Close()
+	const ns = "{ns-work}"
+	require.NoError(t, redistest.Reset(client, ns))
+	q := NewRedisQueue(client)
+	opt := &EnqueueOptions{Namespace: ns, QueueID: "q1"}
+	id := NewJob().ID
+	start := make(chan struct{})
+	type result struct {
+		job      *Job
+		inserted bool
+		err      error
+	}
+	const producers = 16
+	results := make(chan result, producers)
+	for i := 0; i < producers; i++ {
+		go func() {
+			job := NewJob()
+			job.ID = id
+			job.Payload = []byte{byte(i)}
+			<-start
+			inserted, err := q.EnqueueIfAbsent(job, opt)
+			results <- result{job, inserted, err}
+		}()
+	}
+	close(start)
+	var winners []*Job
+	for i := 0; i < producers; i++ {
+		r := <-results
+		require.NoError(t, r.err)
+		if r.inserted {
+			winners = append(winners, r.job)
+		}
+	}
+	require.Len(t, winners, 1)
+	jobs, err := q.BulkFind([]string{id}, &FindOptions{Namespace: ns})
+	require.NoError(t, err)
+	require.NotNil(t, jobs[0])
+	require.Equal(t, winners[0].Payload, jobs[0].Payload)
+}
+
 func TestRedisQueueDequeue(t *testing.T) {
 	client := redistest.NewClient()
 	defer client.Close()
